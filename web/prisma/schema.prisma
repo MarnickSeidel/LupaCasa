@@ -54,6 +54,7 @@ model Listing {
   ownerParticular       Boolean? @map("owner_particular")
   /// 'particular' | 'inmobiliaria' | 'desarrollador' (derived from FR owner.particular / owner.type)
   sellerType            String?  @map("seller_type") @db.VarChar(30)
+  excludedFromDeals     Boolean  @default(false) @map("excluded_from_deals")
   neighborhoodSourceId  String?  @map("neighborhood_source_id") @db.VarChar(120)
   zoneName              String?  @map("zone_name") @db.VarChar(100)
   communeName           String?  @map("commune_name") @db.VarChar(100)
@@ -85,6 +86,7 @@ model Listing {
   timesSeen             Int      @default(1) @map("times_seen")
 
   priceEvents           ListingPriceEvent[]
+  reviews               ListingReview[]
 
   @@index([neighborhood])
   @@index([conjunto])
@@ -120,6 +122,37 @@ model ListingPriceEvent {
   @@index([listingId, recordedAt])
   @@index([externalId, recordedAt])
   @@map("listing_price_events")
+}
+
+/// LLM review proposals for top-scored listings (scraper/listing_review). A human approves.
+model ListingReview {
+  id                 String    @id @default(uuid()) @db.Uuid
+  listingId          String    @map("listing_id") @db.Uuid
+  externalId         String    @map("external_id")
+  city               String?
+  runId              String?   @map("run_id")
+  modelName          String    @map("model")
+  verdict            String    @db.VarChar(10)
+  reason             String    @db.VarChar(40)
+  evidence           String?
+  explanation        String?
+  suggestedChanges   Json?     @map("suggested_changes")
+  signals            Json?
+  inputSnapshot      Json?     @map("input_snapshot")
+  sourceFingerprint  String?   @map("source_fingerprint")
+  dealScoreAtReview  Float?    @map("deal_score_at_review")
+  status             String    @default("pending") @db.VarChar(12)
+  inputTokens        Int?      @map("input_tokens")
+  outputTokens       Int?      @map("output_tokens")
+  createdAt          DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+  decidedAt          DateTime? @map("decided_at") @db.Timestamptz(6)
+  decidedBy          String?   @map("decided_by")
+
+  listing Listing @relation(fields: [listingId], references: [id], onDelete: Cascade)
+
+  @@index([status])
+  @@index([listingId, createdAt])
+  @@map("listing_reviews")
 }
 
 model MonthlyMarketSnapshot {

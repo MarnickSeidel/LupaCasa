@@ -387,6 +387,7 @@ function buildBaseFilters(query: OpportunityQuery): {
   const andFilters: Prisma.ListingWhereInput[] = [
     {
       isActive: true,
+      excludedFromDeals: false,
       pricePerM2: { not: null, gte: CANDIDATE_PPM2_FLOOR },
       areaM2: { gte: MIN_ANALYTICS_AREA_M2 },
       operationType: { contains: "venta", mode: "insensitive" },

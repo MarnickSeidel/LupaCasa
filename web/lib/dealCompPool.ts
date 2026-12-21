@@ -138,6 +138,7 @@ const ventaWhere = (
   const trimmedType = propertyType?.trim() || null
   const where: Prisma.ListingWhereInput = {
     isActive: true,
+    excludedFromDeals: false,
     city,
     operationType: { contains: "venta", mode: "insensitive" },
     pricePerM2: { not: null },
@@ -267,6 +268,7 @@ const loadHouseFloorPool = async (city: string): Promise<DealListingInput[]> => 
   const rows = await prisma.listing.findMany({
     where: {
       isActive: true,
+      excludedFromDeals: false,
       city,
       operationType: { contains: "venta", mode: "insensitive" },
       pricePerM2: { not: null },

@@ -873,6 +873,7 @@ def refresh_deals_after_scrape(
         SELECT {col_sql}
         FROM listings
         WHERE is_active = true
+          AND excluded_from_deals = false
           AND price_per_m2 IS NOT NULL
           AND area_m2 >= 5
           AND operation_type ILIKE %s{city_clause}
@@ -881,6 +882,20 @@ def refresh_deals_after_scrape(
         query_params,
     )
     rows = cur.fetchall()
+
+    # Listings a human excluded after LLM review (bad area, wrong location, ...)
+    # are neither scored nor used as comparables. Clear any old deal flag.
+    cur.execute(
+        f"""
+        UPDATE listings
+        SET is_deal = false, deal_score = NULL
+        WHERE excluded_from_deals = true
+          AND (is_deal = true OR deal_score IS NOT NULL){city_clause}
+        """,
+        city_params,
+    )
+    conn.commit()
+
     if not rows:
         return {"scored": 0, "changed": 0}
 
