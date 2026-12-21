@@ -140,8 +140,11 @@ Write `$LOG/report.md` (use a Bash heredoc) in this format:
 - Total listings: before → after. Active: before → after.
 - Maintenance: deal refresh ✅/❌, zone aggregates ✅/❌, soft-shrink N rows, archived N rows.
 - Cities left for the next run: … (or "none").
+- Listing review: N reviewed, N waiting for approval (or "skipped: no API key" / "failed").
 - Problems / what the owner must do: …
 ```
+
+For the listing-review line, read the `REVIEW_SUMMARY` or `REVIEW_SKIPPED` line at the end of `$LOG/review.log`. If `$LOG/review.md` exists, append it to the report under the bullet list (`cat "$LOG/review.md" >> "$LOG/report.md"`). Don't approve or reject proposals yourself: that's the owner's call (Actions → Listing review → approve/reject, or `python apply_reviews.py`).
 
 **Success** = `ALL_DONE`, no blocks, maintenance OK. **Partial** = some cities cut off, guarded, blocked, or not reached. **Failed** = smoke test failed, nothing scraped, or maintenance failed twice.
 

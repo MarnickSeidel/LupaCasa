@@ -1,0 +1,85 @@
+name: Listing review (LLM)
+
+# Manual control for the listing review agent (docs/LISTING_REVIEW.md):
+#   review  - run the agent now (top N per city, or one city)
+#   list    - show pending proposals in the run log
+#   approve - accept proposals by id prefix (exclude or apply the area fix)
+#   reject  - dismiss proposals by id prefix
+#   eval    - score the agent on the labeled cases (no database writes)
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "review | list | approve | reject | eval"
+        required: true
+        default: list
+        type: choice
+        options: [review, list, approve, reject, eval]
+      city:
+        description: "review: only this city (empty = all)"
+        required: false
+      per_city:
+        description: "review: listings per city"
+        required: false
+        default: "10"
+      ids:
+        description: "approve/reject: review id prefixes, space separated"
+        required: false
+
+concurrency:
+  group: listing-review
+  cancel-in-progress: false
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    defaults:
+      run:
+        working-directory: scraper
+    env:
+      DATABASE_URL: ${{ secrets.DATABASE_URL }}
+      ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+      MODE: ${{ inputs.mode }}
+      CITY: ${{ inputs.city }}
+      PER_CITY: ${{ inputs.per_city }}
+      IDS: ${{ inputs.ids }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: scraper/requirements.txt
+
+      - run: pip install -r requirements.txt
+
+      - name: Validate inputs
+        run: |
+          if [[ ! "$PER_CITY" =~ ^[0-9]{1,2}$ ]]; then echo "::error::per_city must be a number"; exit 1; fi
+          if [[ -n "$IDS" && ! "$IDS" =~ ^[0-9a-f\ -]+$ ]]; then echo "::error::ids must be hex prefixes"; exit 1; fi
+          if [[ "$MODE" =~ ^(approve|reject)$ && -z "$IDS" ]]; then echo "::error::give ids"; exit 1; fi
+
+      - name: Wait for database
+        if: inputs.mode != 'eval'
+        run: python -u wait_for_db.py --timeout 300
+
+      - name: Run
+        run: |
+          case "$MODE" in
+            review)
+              args=(--per-city "$PER_CITY" --report review.md)
+              [ -n "$CITY" ] && args+=(--city "$CITY")
+              python -u review_top_listings.py "${args[@]}"
+              [ -f review.md ] && cat review.md >> "$GITHUB_STEP_SUMMARY" ;;
+            list)    python -u apply_reviews.py list ;;
+            approve) python -u apply_reviews.py approve $IDS ;;
+            reject)  python -u apply_reviews.py reject $IDS ;;
+            eval)
+              python -u eval_listing_review.py --out eval.json
+              { echo '### Listing review eval'; echo '```'; \
+                python -c "import json;print(json.load(open('eval.json'))['summary'])"; echo '```'; } >> "$GITHUB_STEP_SUMMARY" ;;
+          esac

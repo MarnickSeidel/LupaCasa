@@ -146,6 +146,20 @@ jobs:
           python -u refresh_derived_data.py --soft-shrink --shrink-days 14 2>&1 | tee "$LOG/maintenance.log"
           python -u archive_inactive_listings.py --apply --days 90 2>&1 | tee -a "$LOG/maintenance.log"
 
+      - name: LLM review of top listings
+        # Agent reviews the top 10 per city by deal score and stores proposals
+        # (suspect / exclude / area corrections) as pending. Nothing changes on
+        # the site until a human approves. Skips itself without ANTHROPIC_API_KEY.
+        if: always() && steps.due.outputs.cities != '' && steps.smoke.outcome == 'success'
+        continue-on-error: true
+        timeout-minutes: 40
+        working-directory: scraper
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+        run: |
+          set -o pipefail
+          python -u review_top_listings.py --per-city 10 --report "$LOG/review.md" 2>&1 | tee "$LOG/review.log"
+
       - name: Claude reviews and reports
         # Also runs when an earlier step failed (database down, crash before
         # scraping), so a broken run is always reported instead of failing silently.
