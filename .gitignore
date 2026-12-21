@@ -9,7 +9,6 @@ scraper/.venv/
 scraper/__pycache__/
 scraper/.env
 scraper/*.log
-scraper/debug_listing.png
 scraper/_nb_snapshot*.json
 scraper/CV/
 
