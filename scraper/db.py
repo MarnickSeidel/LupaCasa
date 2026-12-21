@@ -818,8 +818,11 @@ def refresh_deals_after_scrape(
     threshold_pct: Optional[float] = None,
     *,
     city: Optional[str] = None,
-) -> None:
-    """Recompute is_deal and deal_score using dealEngine-aligned comp pools."""
+) -> dict[str, int]:
+    """Recompute is_deal and deal_score using dealEngine-aligned comp pools.
+
+    Writes only rows whose is_deal/deal_score changed; returns counts.
+    """
     del threshold_pct  # legacy param; positive discount is required instead
     cur = conn.cursor()
     city_clause = ""
@@ -873,12 +876,13 @@ def refresh_deals_after_scrape(
           AND price_per_m2 IS NOT NULL
           AND area_m2 >= 5
           AND operation_type ILIKE %s{city_clause}
+        ORDER BY id
         """,
         query_params,
     )
     rows = cur.fetchall()
     if not rows:
-        return
+        return {"scored": 0, "changed": 0}
 
     pool: list[DealListingInput] = [
         listing_from_row(row, listing_cols) for row in rows
@@ -919,13 +923,35 @@ def refresh_deals_after_scrape(
         )
         updates.append((is_deal, analysis.deal_score, subject.id))
 
-    execute_batch(
-        cur,
-        "UPDATE listings SET is_deal = %s, deal_score = %s WHERE id = %s::uuid",
-        updates,
-        page_size=200,
-    )
+    # Only rewrite rows whose deal fields actually changed. An unconditional
+    # UPDATE creates a new row version (+ index entries) for every active listing
+    # on each refresh, which is the main source of table bloat.
+    changed_total = 0
+    for start in range(0, len(updates), 1000):
+        chunk = updates[start : start + 1000]
+        changed = execute_values(
+            cur,
+            """
+            UPDATE listings AS l
+            SET is_deal = v.is_deal, deal_score = v.deal_score
+            FROM (VALUES %s) AS v(is_deal, deal_score, id)
+            WHERE l.id = v.id
+              AND (l.is_deal, l.deal_score) IS DISTINCT FROM (v.is_deal, v.deal_score)
+            RETURNING l.id
+            """,
+            chunk,
+            template="(%s::boolean, %s::float8, %s::uuid)",
+            page_size=1000,
+            fetch=True,
+        )
+        changed_total += len(changed)
     conn.commit()
+    print(
+        f"DEAL_REFRESH scored={len(updates)} changed={changed_total} "
+        f"unchanged={len(updates) - changed_total}",
+        flush=True,
+    )
+    return {"scored": len(updates), "changed": changed_total}
 
 
 def archive_inactive_to_facts(

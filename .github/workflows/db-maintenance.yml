@@ -1,0 +1,95 @@
+name: DB maintenance (VACUUM FULL listings)
+
+# Manual only. Takes a fresh, verified, encrypted backup first; the vacuum job
+# does not start unless the backup job succeeded.
+#
+# VACUUM FULL takes an ACCESS EXCLUSIVE lock on `listings`: the website cannot
+# read listings until it finishes (expect a few minutes on Nano compute).
+# Shares the monthly-scrape concurrency group so it never overlaps a scrape.
+on:
+  workflow_dispatch:
+    inputs:
+      confirm:
+        description: 'Type "VACUUM FULL listings" to run'
+        required: true
+      vacuum:
+        description: "Run the vacuum (false = backup + size/index report only)"
+        type: boolean
+        default: true
+
+concurrency:
+  group: monthly-scrape
+  cancel-in-progress: false
+
+jobs:
+  guard:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Check confirmation
+        env:
+          CONFIRM: ${{ inputs.confirm }}
+        run: |
+          if [ "$CONFIRM" != "VACUUM FULL listings" ]; then
+            echo "::error::Confirmation text did not match. Nothing was run."
+            exit 1
+          fi
+
+  backup:
+    needs: guard
+    uses: ./.github/workflows/db-backup.yml
+    secrets:
+      DATABASE_URL: ${{ secrets.DATABASE_URL }}
+
+  maintain:
+    needs: backup
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    env:
+      DATABASE_URL: ${{ secrets.DATABASE_URL }}
+      PGOPTIONS: "-c statement_timeout=0 -c lock_timeout=60s"
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install psql 17
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q postgresql-common
+          sudo /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y
+          sudo apt-get install -y -q postgresql-client-17
+          echo "/usr/lib/postgresql/17/bin" >> "$GITHUB_PATH"
+
+      - name: Sizes and bloat (before)
+        run: |
+          psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f scraper/sql/db_size_report.sql | tee before.txt
+          { echo '### Before'; echo '```'; cat before.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: VACUUM FULL listings
+        if: ${{ inputs.vacuum }}
+        run: |
+          # Supabase can switch an over-quota project to read-only; VACUUM needs read-write.
+          psql "$DATABASE_URL" -v ON_ERROR_STOP=1 <<'SQL'
+          set default_transaction_read_only = off;
+          \timing on
+          vacuum (full, verbose, analyze) listings;
+          SQL
+
+      - name: Sizes (after)
+        if: ${{ inputs.vacuum }}
+        run: |
+          psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f scraper/sql/db_size_report.sql | tee after.txt
+          { echo '### After'; echo '```'; cat after.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Index usage and column sizes (Phase 4 input)
+        run: |
+          psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f scraper/sql/slimming_report.sql | tee slimming.txt
+          { echo '### Index usage / heavy columns'; echo '```'; cat slimming.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: db-maintenance-report-${{ github.run_id }}
+          path: "*.txt"
+          retention-days: 30
+          if-no-files-found: ignore

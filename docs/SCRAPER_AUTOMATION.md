@@ -184,3 +184,11 @@ python -m venv .venv
 .\.venv\Scripts\python.exe cities_due.py
 .\.venv\Scripts\python.exe run_monthly_refresh.py --only pereira
 ```
+
+## 8. Database size, backups and VACUUM
+
+Free plan limit is 0.5 GB and there are no Supabase backups, so:
+
+- **`db-backup.yml`** — weekly (Sun 07:17 UTC) and manual. `pg_dump` of the `public` schema, verified (size, `listings` table + data in the TOC, row count), encrypted with `age` to the repo variable `BACKUP_AGE_RECIPIENT`, uploaded as an artifact kept 30 days. The repo is public, so the job refuses to run without that public key. Keep the private key (`age-keygen` output) offline.
+- **`db-maintenance.yml`** — manual only. Type `VACUUM FULL listings` to confirm. Runs a fresh backup first, then `vacuum (full, verbose, analyze) listings`, with before/after sizes and the index/column report (`scraper/sql/*.sql`) in the run summary. Locks `listings` for a few minutes; shares the `monthly-scrape` concurrency group so it never overlaps a scrape.
+- Every scrape prints `WRITE_SUMMARY inserted= updated= rewritten_same_fingerprint= seen_only=`, and the deal refresh prints `DEAL_REFRESH scored= changed= unchanged=`. `seen_only` rows are still a full row rewrite (last_seen_at), see the Phase 4 proposal.

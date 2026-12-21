@@ -1,0 +1,117 @@
+name: DB backup (weekly)
+
+# Logical backup of the public schema (all app tables + data) from Supabase.
+# The Free plan has no automatic backups, so this is the only copy.
+#
+# The repo is PUBLIC: any signed-in GitHub user can download workflow artifacts.
+# The dump is therefore encrypted with `age` before upload, to the public key in
+# the repo variable BACKUP_AGE_RECIPIENT. The matching private key never touches
+# GitHub. No recipient configured = the job fails instead of uploading plaintext.
+#
+# Restore (on your own machine):
+#   age -d -i key.txt lupacasa_<date>.dump.age > lupacasa.dump
+#   pg_restore --list lupacasa.dump | head
+#   pg_restore --no-owner -d "$TARGET_DB_URL" lupacasa.dump
+on:
+  schedule:
+    - cron: "17 7 * * 0" # Sundays 07:17 UTC (02:17 Bogotá)
+  workflow_dispatch:
+  workflow_call:
+    secrets:
+      DATABASE_URL:
+        required: true
+
+concurrency:
+  group: db-backup
+  cancel-in-progress: false
+
+jobs:
+  backup:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    env:
+      DATABASE_URL: ${{ secrets.DATABASE_URL }}
+      AGE_RECIPIENT: ${{ vars.BACKUP_AGE_RECIPIENT }}
+      PG_MAJOR: "17"
+      # A healthy dump is ~100+ MB today; anything under this is treated as broken.
+      MIN_DUMP_BYTES: "20000000"
+      MIN_LISTINGS_ROWS: "10000"
+    steps:
+      - name: Check configuration
+        run: |
+          if [ -z "$DATABASE_URL" ]; then echo "::error::DATABASE_URL secret is missing"; exit 1; fi
+          if [ -z "$AGE_RECIPIENT" ]; then
+            echo "::error::Repo variable BACKUP_AGE_RECIPIENT (age public key) is not set. Refusing to upload an unencrypted dump from a public repo."
+            exit 1
+          fi
+
+      - name: Install pg_dump ${{ env.PG_MAJOR }} and age
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q postgresql-common age
+          sudo /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y
+          sudo apt-get install -y -q "postgresql-client-${PG_MAJOR}"
+          echo "/usr/lib/postgresql/${PG_MAJOR}/bin" >> "$GITHUB_PATH"
+
+      - name: Check server version
+        run: |
+          server=$(psql "$DATABASE_URL" -tAc "show server_version_num")
+          server_major=$((server / 10000))
+          echo "Server Postgres major: $server_major, client: $PG_MAJOR"
+          if [ "$server_major" -gt "$PG_MAJOR" ]; then
+            echo "::error::Server is Postgres $server_major, newer than pg_dump $PG_MAJOR. Bump PG_MAJOR."
+            exit 1
+          fi
+          psql "$DATABASE_URL" -tAc "select count(*) from listings" > listings_rows.txt
+          echo "listings rows: $(cat listings_rows.txt)"
+
+      - name: Dump public schema
+        run: |
+          set -euo pipefail
+          OUT="lupacasa_$(date -u +%Y-%m-%d_%H%M).dump"
+          echo "OUT=$OUT" >> "$GITHUB_ENV"
+          pg_dump "$DATABASE_URL" --format=custom --compress=9 --no-owner \
+            --schema=public -f "$OUT"
+          ls -l "$OUT"
+
+      - name: Verify dump
+        run: |
+          set -euo pipefail
+          bytes=$(stat -c %s "$OUT")
+          echo "Dump size: $bytes bytes"
+          if [ "$bytes" -lt "$MIN_DUMP_BYTES" ]; then
+            echo "::error::Dump is only $bytes bytes (< $MIN_DUMP_BYTES). Treating as failed."
+            exit 1
+          fi
+          pg_restore --list "$OUT" > toc.txt
+          grep -q "TABLE public listings " toc.txt || { echo "::error::listings table missing from dump"; exit 1; }
+          grep -q "TABLE DATA public listings " toc.txt || { echo "::error::listings data missing from dump"; exit 1; }
+          rows=$(cat listings_rows.txt)
+          if [ "$rows" -lt "$MIN_LISTINGS_ROWS" ]; then
+            echo "::error::listings has only $rows rows (< $MIN_LISTINGS_ROWS). Not overwriting good backups with this."
+            exit 1
+          fi
+          {
+            echo "### DB backup"
+            echo "- File: \`$OUT.age\` (encrypted)"
+            echo "- Size: $(numfmt --to=iec "$bytes")"
+            echo "- listings rows: $rows"
+            echo "- Tables in dump: $(grep -c 'TABLE DATA public' toc.txt)"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Encrypt
+        run: |
+          set -euo pipefail
+          age -r "$AGE_RECIPIENT" -o "$OUT.age" "$OUT"
+          rm -f "$OUT"
+          ls -l "$OUT.age"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: db-backup-${{ github.run_id }}
+          path: ${{ env.OUT }}.age
+          retention-days: 30
+          if-no-files-found: error
+          compression-level: 0

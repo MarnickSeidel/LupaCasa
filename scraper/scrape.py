@@ -1391,9 +1391,18 @@ def run() -> None:
                 **stats
             )
         )
+        touched = 0
         if skipped_ids:
             touched = touch_listings_last_seen(conn, list(skipped_ids))
             print(f"Touched last_seen for {touched} unchanged listings still on market.")
+        # One grep-able line per run: what this run actually wrote to listings.
+        print(
+            "WRITE_SUMMARY inserted={new} updated={changed} "
+            "rewritten_same_fingerprint={unchanged} seen_only={touched}".format(
+                touched=touched, **stats
+            ),
+            flush=True,
+        )
         if SKIP_DEAL_REFRESH:
             print("Skipped deal refresh (SKIP_DEAL_REFRESH=1).")
         else:
