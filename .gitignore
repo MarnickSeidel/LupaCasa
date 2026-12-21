@@ -12,6 +12,7 @@ scraper/.venv/
 __pycache__/
 scraper/*.log
 scraper/_nb_snapshot*.json
+scraper/listing_review/eval/real_cases.jsonl
 scraper/CV/
 
 # Claude Code (personal settings)
