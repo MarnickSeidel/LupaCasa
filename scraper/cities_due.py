@@ -1,8 +1,13 @@
 #!/usr/bin/env python3
 """
-Print city ids (from CITIES) not refreshed within the last N days.
+Print city ids (from CITIES) not refreshed within the last N days, stalest first.
 
 Used by the monthly GitHub Actions scrape to resume partial runs.
+
+A city counts as refreshed when its typical active listing (the median
+last_seen_at) is recent. MAX(last_seen_at) is not enough: the 20-listing
+Pereira smoke test would make Pereira look fresh. Stalest cities go first so
+the time budget isn't always spent on the same big cities.
 
 Usage:
   python cities_due.py              # cities not seen in the last 7 days
@@ -38,24 +43,26 @@ def main() -> int:
     conn = psycopg2.connect(url)
     try:
         cur = conn.cursor()
-        due: list[str] = []
-        for cid, _slug, _cdef, _ddef, dblike in CITIES:
+        due: list[tuple[float, int, str]] = []
+        for order, (cid, _slug, _cdef, _ddef, dblike) in enumerate(CITIES):
             cur.execute(
                 """
-                SELECT COALESCE(
-                  MAX(last_seen_at) > NOW() - (%s * interval '1 day'), false
-                )
+                SELECT EXTRACT(EPOCH FROM percentile_disc(0.5) WITHIN GROUP (ORDER BY last_seen_at)),
+                       percentile_disc(0.5) WITHIN GROUP (ORDER BY last_seen_at)
+                         > NOW() - (%s * interval '1 day')
                 FROM listings
-                WHERE city ILIKE %s
+                WHERE city ILIKE %s AND is_active AND last_seen_at IS NOT NULL
                 """,
                 (max(0, args.days), dblike),
             )
-            if not cur.fetchone()[0]:
-                due.append(cid)
+            median_epoch, fresh = cur.fetchone()
+            if not fresh:
+                # No active listings yet -> 0, i.e. first in line.
+                due.append((float(median_epoch or 0), order, cid))
     finally:
         conn.close()
 
-    print(" ".join(due))
+    print(" ".join(cid for _age, _order, cid in sorted(due)))
     return 0
 
 
