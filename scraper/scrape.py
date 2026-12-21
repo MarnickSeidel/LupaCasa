@@ -1285,6 +1285,10 @@ def run() -> None:
     maybe_random_pre_navigation_delay()
     page_num = START_PAGE
     no_action_pages = 0
+    # Set when a page fails for a reason other than "past the last page" (403,
+    # 429, 5xx, timeout, missing __NEXT_DATA__). The run then exits non-zero so
+    # callers know this type was NOT fully seen and must not deactivate listings.
+    fetch_failed_page: int | None = None
     conn = connect()
     load_all_catalogs()
     listing_to_row._peer_counts = fetch_peer_counts(conn, CITY_DEFAULT)
@@ -1302,7 +1306,12 @@ def run() -> None:
             ValueError,
             json.JSONDecodeError,
         ) as e:
+            if isinstance(e, urllib.error.HTTPError) and e.code == 404:
+                print(f"Page {page_num}: 404, treating as end of results.")
+                break
             print(f"Page {page_num}: failed to fetch/parse ({e}).")
+            print(f"FETCH_FAILED page={page_num} url={url}")
+            fetch_failed_page = page_num
             break
 
         page_rows: list[dict[str, Any]] = []
@@ -1392,6 +1401,14 @@ def run() -> None:
             print(f"Recomputed is_deal for {CITY_DEFAULT} from neighborhood (or city) averages.")
     finally:
         conn.close()
+
+    if fetch_failed_page is not None:
+        # Rows collected before the failure are already saved above.
+        print(
+            f"Exiting with code 3: page {fetch_failed_page} failed, "
+            "this listing URL was not fully scraped."
+        )
+        sys.exit(3)
 
 
 if __name__ == "__main__":

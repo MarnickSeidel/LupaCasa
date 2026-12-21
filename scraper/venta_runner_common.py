@@ -101,7 +101,10 @@ def scrape_until_cap(
         )
 
         if proc.returncode != 0:
-            logs.append("scrape.py non-zero exit; stopping this type.")
+            total += prepared
+            logs.append(
+                f"FETCH_FAILED: scrape.py exit {proc.returncode}; stopping this type."
+            )
             break
 
         total += prepared
@@ -119,6 +122,28 @@ def scrape_until_cap(
         next_start = max_page + 1
 
     return total, logs
+
+
+def _count_city_listings(city: str, *, seen_since: datetime | None = None) -> int:
+    """Active listings in the city, or (with seen_since) listings seen since then."""
+    from db import connect
+
+    conn = connect()
+    try:
+        cur = conn.cursor()
+        if seen_since is None:
+            cur.execute(
+                "SELECT COUNT(*) FROM listings WHERE city ILIKE %s AND is_active",
+                (city,),
+            )
+        else:
+            cur.execute(
+                "SELECT COUNT(*) FROM listings WHERE city ILIKE %s AND last_seen_at >= %s",
+                (city, seen_since),
+            )
+        return int(cur.fetchone()[0])
+    finally:
+        conn.close()
 
 
 def print_city_db_report(city_where_ilike: str) -> None:
@@ -169,8 +194,15 @@ def run_city_venta_types(
 ) -> None:
     """
     For each venta path, scrape until per-type cap or exhaustion (multi-pass).
+
+    Afterwards, unseen listings in the city are marked inactive and a monthly
+    snapshot is captured, but ONLY if every property type was fully scraped and
+    enough of the city's active listings were seen. Otherwise a blocked or broken
+    run would wipe the city from the site (see docs/SCRAPER_AUTOMATION.md).
     """
     run_started_at = datetime.now(timezone.utc)
+    active_before = _count_city_listings(city_default)
+    failed_types: list[str] = []
     base = "https://www.fincaraiz.com.co"
     for plabel, path in VENTA_PATHS:
         cap = casas_apto_max if path in _HEAVY_PATHS else default_max
@@ -180,7 +212,7 @@ def run_city_venta_types(
             f"(target cap {cap}, multi-pass until cap or exhaustion)\n{'=' * 60}\n",
             flush=True,
         )
-        total, _logs = scrape_until_cap(
+        total, type_logs = scrape_until_cap(
             listing_url=listing_url,
             city_default=city_default,
             department_default=department_default,
@@ -188,13 +220,39 @@ def run_city_venta_types(
             start_page=1,
             max_stale_pages=stale_pages,
         )
+        if any(line.startswith("FETCH_FAILED") for line in type_logs):
+            failed_types.append(plabel)
         print(
             f"\n>>> {city_label} / {plabel}: collected {total} actionable (target {cap})\n",
             flush=True,
         )
 
+    seen = _count_city_listings(city_default, seen_since=run_started_at)
+    min_ratio = float(os.environ.get("MIN_SEEN_RATIO", "0.7"))
+    reason = ""
+    if failed_types:
+        reason = f"fetch failed for {', '.join(failed_types)}"
+    elif active_before >= 50 and seen < min_ratio * active_before:
+        reason = (
+            f"only {seen} of {active_before} active listings seen "
+            f"(< {min_ratio:.0%})"
+        )
+    if reason:
+        print(
+            f"\n>>> {city_label}: SKIPPED_DEACTIVATION ({reason}). "
+            "No listings marked inactive, no monthly snapshot.\n",
+            flush=True,
+        )
+        print_city_db_report(db_report_ilike)
+        return
+
     from db import capture_monthly_snapshots, connect, mark_inactive_listings
 
+    print(
+        f">>> {city_label}: seen {seen} of {active_before} active listings; "
+        "deactivation guard passed.",
+        flush=True,
+    )
     conn = connect()
     try:
         marked = mark_inactive_listings(

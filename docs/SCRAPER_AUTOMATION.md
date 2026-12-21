@@ -8,7 +8,7 @@ This file is the **instruction set** for Claude Code when it runs inside `.githu
 
 LupaCasa (`web/`, Next.js) shows Colombian residential **listing asking prices** from [Finca Raíz](https://www.fincaraiz.com.co). The Python scraper in `scraper/` reads Finca Raíz listing pages (plain HTTP + the page's `__NEXT_DATA__` JSON, no browser) and writes rows into the production **PostgreSQL database on Supabase**. The website reads that same database.
 
-Each month every city in `CITIES` (`scraper/run_all_cities_venta_refresh.py`) is re-scraped for all *venta* property types. When a city **finishes**, listings that weren't seen are marked inactive and a monthly price snapshot is saved. Afterwards, deal scores and the `zone_list_aggregates` materialized view are refreshed, old inactive rows are shrunk, and listings inactive for over 90 days are archived.
+Each month every city in `CITIES` (`scraper/run_all_cities_venta_refresh.py`) is re-scraped for all *venta* property types. When a city **finishes**, listings that weren't seen are marked inactive and a monthly price snapshot is saved, **unless the deactivation guard trips**: if any page of any property type failed to fetch (403/429/5xx/timeout/missing `__NEXT_DATA__`; `scrape.py` exits 3), or fewer than 70% (`MIN_SEEN_RATIO`) of the city's active listings were seen, the city logs `>>> <City>: SKIPPED_DEACTIVATION (<reason>)` and nothing is deactivated or snapshotted. New and changed listings are still saved. Afterwards, deal scores and the `zone_list_aggregates` materialized view are refreshed, old inactive rows are shrunk, and listings inactive for over 90 days are archived.
 
 ---
 
@@ -21,7 +21,7 @@ The **workflow does the scraping**. **Claude runs last** to review the logs, fix
 | Find cities due | `scraper/cities_due.py`: cities not refreshed in the last 7 days. If none are due, everything else is skipped. | `cities_due.txt` |
 | Record before numbers | Listing counts per city | `before.txt` |
 | Smoke test | Scrapes 20 Pereira apartments (no deactivation) | `smoke.log`; `SMOKE_OK` / `SMOKE_FAILED` in `status.txt` |
-| Scrape due cities | One city at a time. Stops if a city looks blocked (≥4 of its 8 property types fail on page 1). Won't start a new city after 3.5 h. | `<city>.log`; `START` / `DONE` / `BLOCKED` / `TIME_UP` / `ALL_DONE` in `status.txt` |
+| Scrape due cities | One city at a time. Stops if a city looks blocked (≥4 of its 8 property types fail on page 1). Won't start a new city after 3.5 h. | `<city>.log`; `START` / `DONE` / `GUARDED` / `BLOCKED` / `TIME_UP` / `ALL_DONE` in `status.txt` |
 | Maintenance | `refresh_derived_data.py --soft-shrink`, then `archive_inactive_listings.py --apply --days 90` | `maintenance.log` |
 | **Claude reviews and reports** | §4 below | report + GitHub issue |
 
@@ -65,18 +65,19 @@ How to read `status.txt`:
 
 | Line | Meaning |
 |------|---------|
-| `SMOKE_FAILED` | Nothing was scraped. Look at `smoke.log`: HTTP 403/429/captcha = blocked (§5); `__NEXT_DATA__ script not found` or a traceback = scraper broken (§6). |
+| `SMOKE_FAILED` | Nothing was scraped. Look at `smoke.log`: HTTP 403/429/captcha = blocked (nothing was deactivated, nothing to undo); `__NEXT_DATA__ script not found` or a traceback = scraper broken (§6). |
 | `DONE <city> fails=N` | City finished. N = property types whose page 1 failed (0 is healthy, 1–3 is worth mentioning). |
+| `GUARDED <city>` | The deactivation guard tripped (reason in the city log's `SKIPPED_DEACTIVATION` line). Listings were **not** marked inactive; nothing to undo. Report the reason. If it says "only X of Y seen" with no fetch failures, the scraper may be missing pages: say so in Problems. |
 | `START <city>` with no matching `DONE` | City was cut off by the time limit. Harmless (nothing marked inactive); it will be retried tomorrow. |
-| `BLOCKED <city>` | The city finished while blocked, so its listings were probably wrongly marked inactive → §5. |
+| `BLOCKED <city>` | ≥4 types failed on page 1, so the remaining cities were not started. The guard should also have logged `SKIPPED_DEACTIVATION` for this city (nothing to undo). Only if it did **not** → §5. |
 | `TIME_UP before <city>` | Remaining cities will run tomorrow. Normal. |
 | `ALL_DONE` | Every due city finished. |
 
-Also check each finished city's `>>> <City>: marked N listings inactive` line. If N is more than about **half** of that city's active count in `before.txt`, treat the city as blocked (§5) even without a `BLOCKED` line.
+Also check each finished city's `>>> <City>: marked N listings inactive` line. The guard should prevent mass deactivation, so if N is still more than about **a third** of that city's active count in `before.txt`, something slipped past it: treat the city as blocked (§5) and say so in Problems.
 
 ### Step 2 — Fix blocked cities (only if needed)
 
-For each blocked city, follow §5. If you reactivated anything, refresh deal scores again so the reactivated listings are scored:
+For each city that needs §5 (rare now), follow it. If you reactivated anything, refresh deal scores again so the reactivated listings are scored:
 
 ```bash
 cd "$GITHUB_WORKSPACE/scraper" && python -u refresh_derived_data.py
@@ -111,7 +112,7 @@ Write `$LOG/report.md` (use a Bash heredoc) in this format:
 
 | City | Active before | Active after | Marked inactive | Page-1 failures | Status |
 |------|---------------|--------------|-----------------|-----------------|--------|
-| …    | …             | …            | …               | …               | done / blocked (reactivated) / cut off / not reached |
+| …    | …             | …            | …               | …               | done / guarded (not deactivated) / blocked / reactivated / cut off / not reached |
 
 - Total listings: before → after. Active: before → after.
 - Maintenance: deal refresh ✅/❌, zone aggregates ✅/❌, soft-shrink N rows, archived N rows.
@@ -119,7 +120,7 @@ Write `$LOG/report.md` (use a Bash heredoc) in this format:
 - Problems / what the owner must do: …
 ```
 
-**Success** = `ALL_DONE`, no blocks, maintenance OK. **Partial** = some cities cut off, blocked, or not reached. **Failed** = smoke test failed, nothing scraped, or maintenance failed twice.
+**Success** = `ALL_DONE`, no blocks, maintenance OK. **Partial** = some cities cut off, guarded, blocked, or not reached. **Failed** = smoke test failed, nothing scraped, or maintenance failed twice.
 
 Publish it:
 
@@ -132,15 +133,17 @@ gh issue create --repo "$GITHUB_REPOSITORY" \
 
 ---
 
-## 5. Blocked city (403 / 429 / captcha / mass failures)
+## 5. City wrongly deactivated (fallback, should be rare)
 
-The city's listings were marked inactive because the scraper couldn't see them. Restore them. The DB city name is the third value in the city's `CITIES` tuple (e.g. `bogota` → `Bogota`, `santa-marta` → `Santa Marta`):
+Normally the deactivation guard prevents this. Use this section only when a city was marked inactive en masse **without** a `SKIPPED_DEACTIVATION` line. The DB city name is the third value in the city's `CITIES` tuple (e.g. `bogota` → `Bogota`, `santa-marta` → `Santa Marta`):
 
 ```bash
 cd "$GITHUB_WORKSPACE/scraper"
-python reactivate_listings.py --city "<DB city name>"          # dry run: shows count
-python reactivate_listings.py --apply --city "<DB city name>"
+python reactivate_listings.py --city "<DB city name>" --lookback-days 40          # dry run: shows count
+python reactivate_listings.py --apply --city "<DB city name>" --lookback-days 40
 ```
+
+`--lookback-days 40` limits it to listings seen in the previous monthly run; the default 90 would also revive listings correctly deactivated in earlier months. The Maintenance step's soft-shrink has already cleared the detail fields of these rows; they come back on the next scrape. Mention this in the report.
 
 Then do Step 2's deal refresh. Mark the result **Partial**. Don't retry the scrape; the next scheduled day retries remaining cities once.
 

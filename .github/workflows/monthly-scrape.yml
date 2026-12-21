@@ -74,12 +74,13 @@ jobs:
         if: steps.due.outputs.cities != ''
         working-directory: scraper
         run: |
-          set -o pipefail
+          # scrape.py exits 3 when a page fails to fetch (rows before it are kept).
           LISTING_URL=https://www.fincaraiz.com.co/venta/apartamentos/pereira/risaralda \
           CITY_DEFAULT=Pereira DEPARTMENT_DEFAULT=Risaralda \
           MAX_LISTINGS_PER_RUN=20 MAX_NO_ACTION_PAGES=2 \
-          python -u scrape.py 2>&1 | tee "$LOG/smoke.log"
-          if grep -q "^Page 1: failed to fetch/parse" "$LOG/smoke.log"; then
+          python -u scrape.py > "$LOG/smoke.log" 2>&1 || true
+          cat "$LOG/smoke.log"
+          if grep -q "^Page 1: failed to fetch/parse\|^Traceback" "$LOG/smoke.log"; then
             echo "SMOKE_FAILED" >> "$LOG/status.txt"
             exit 1
           fi
@@ -95,6 +96,9 @@ jobs:
         run: |
           # Don't start a new city after 3.5h; a city cut off mid-way is harmless
           # (inactive-marking only runs once all its property types finish).
+          # venta_runner_common also skips inactive-marking for a city when any
+          # page failed to fetch or < MIN_SEEN_RATIO of its active listings were
+          # seen (logged as SKIPPED_DEACTIVATION).
           deadline=$(( $(date +%s) + 210 * 60 ))
           for c in $CITIES_DUE; do
             if [ "$(date +%s)" -ge "$deadline" ]; then
@@ -102,9 +106,12 @@ jobs:
             fi
             echo "START $c $(date -u +%FT%TZ)" >> "$LOG/status.txt"
             echo "::group::$c"
-            python -u run_all_cities_venta_refresh.py --only "$c" 2>&1 | tee "$LOG/$c.log" | grep -E "^>>> |^Page 1: failed" || true
+            python -u run_all_cities_venta_refresh.py --only "$c" 2>&1 | tee "$LOG/$c.log" | grep -E "^>>> |^Page 1: failed|^FETCH_FAILED" || true
             echo "::endgroup::"
             fails=$(grep -c "^Page 1: failed to fetch/parse" "$LOG/$c.log" || true)
+            if grep -q "SKIPPED_DEACTIVATION" "$LOG/$c.log"; then
+              echo "GUARDED $c fails=$fails" >> "$LOG/status.txt"
+            fi
             if [ "$fails" -ge 4 ]; then
               echo "BLOCKED $c fails=$fails" >> "$LOG/status.txt"; exit 0
             fi
