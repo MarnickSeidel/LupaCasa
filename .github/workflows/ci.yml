@@ -11,6 +11,25 @@ jobs:
     defaults:
       run:
         working-directory: web
+    # next build pre-renders pages that query the database, so CI needs a real
+    # (empty) Postgres with the schema applied. Throwaway; no production data.
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: ci
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      DATABASE_URL: postgresql://postgres:postgres@localhost:5432/ci?schema=public
+      DIRECT_URL: postgresql://postgres:postgres@localhost:5432/ci?schema=public
 
     steps:
       - uses: actions/checkout@v4
@@ -33,11 +52,11 @@ jobs:
       - name: Typecheck
         run: npx tsc --noEmit
 
+      - name: Apply migrations to CI database
+        run: npx prisma migrate deploy
+
       - name: Build
         run: npm run build
-        env:
-          DATABASE_URL: postgresql://postgres:postgres@localhost:5432/ci?schema=public
-          DIRECT_URL: postgresql://postgres:postgres@localhost:5432/ci?schema=public
 
   scraper:
     runs-on: ubuntu-latest
