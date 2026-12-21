@@ -44,3 +44,36 @@ def test_text_only_answer_gets_nudged():
     run = review_listing(client, LISTING, {}, StaticBackend())
     assert run.result.verdict == "ok"
     assert client.requests[1]["messages"][-1] == {"role": "user", "content": "Call submit_review now."}
+
+
+class _SdkBlock:
+    """Mimics an SDK content block (pydantic model with model_dump)."""
+
+    def __init__(self, **fields):
+        self.__dict__.update(fields)
+
+    def model_dump(self, exclude_none=False):
+        return {k: v for k, v in self.__dict__.items() if not (exclude_none and v is None)}
+
+
+def test_thinking_block_is_sent_back_unchanged():
+    thinking = _SdkBlock(type="thinking", thinking="Let me check comparables.", signature="sig123")
+    call_tool = _SdkBlock(type="tool_use", id="t1", name="get_comparables", input={}, caller=None)
+    client = FakeClient([thinking, call_tool], [tool_use("submit_review", {**SUBMIT, "verdict": "ok"})])
+    review_listing(client, LISTING, {}, StaticBackend())
+    sent = client.requests[1]["messages"][1]["content"]
+    assert sent[0] == {"type": "thinking", "thinking": "Let me check comparables.", "signature": "sig123"}
+    assert sent[1] == {"type": "tool_use", "id": "t1", "name": "get_comparables", "input": {}}
+
+
+def test_forced_submit_falls_back_when_tool_choice_rejected():
+    class Rejecting(FakeClient):
+        def create(self, **kwargs):
+            if "tool_choice" in kwargs:
+                self.requests.append(kwargs)
+                raise RuntimeError("tool_choice not supported with thinking")
+            return super().create(**kwargs)
+
+    client = Rejecting([tool_use("get_price_history", id="a")], [tool_use("submit_review", SUBMIT)])
+    run = review_listing(client, LISTING, {}, StaticBackend(), max_steps=1)
+    assert run.forced_submit and run.result.verdict == "exclude"

@@ -86,13 +86,15 @@ def build_prompt(listing: dict[str, Any], signals: dict[str, Any], city_median_p
 
 
 def _block_to_dict(block: Any) -> dict[str, Any]:
+    """Convert a response block for the next request WITHOUT dropping fields.
+
+    Thinking blocks must be sent back exactly as received (text and signature),
+    or the API rejects the next turn. SDK objects are dumped whole."""
     if isinstance(block, dict):
         return block
-    if block.type == "tool_use":
-        return {"type": "tool_use", "id": block.id, "name": block.name, "input": block.input}
-    if block.type == "text":
-        return {"type": "text", "text": block.text}
-    return {"type": block.type}
+    if hasattr(block, "model_dump"):
+        return block.model_dump(exclude_none=True)
+    return {k: v for k, v in vars(block).items() if v is not None}
 
 
 def review_listing(
@@ -151,7 +153,14 @@ def review_listing(
     run.forced_submit = True
     if messages[-1]["role"] == "assistant":
         messages.append({"role": "user", "content": "Call submit_review now."})
-    content = call(tool_choice={"type": "tool", "name": "submit_review"})
+    try:
+        content = call(tool_choice={"type": "tool", "name": "submit_review"})
+    except Exception as exc:
+        # Forcing a specific tool isn't allowed while the model is thinking;
+        # fall back to asking for it.
+        if "tool_choice" not in str(exc) and "thinking" not in str(exc):
+            raise
+        content = call()
     for b in content:
         if b.get("type") == "tool_use" and b["name"] == "submit_review":
             run.result = validate_review(b.get("input") or {}, text, signals)

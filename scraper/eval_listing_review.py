@@ -94,7 +94,7 @@ def main() -> int:
         client = anthropic.Anthropic()
 
     cases = load_cases()
-    tp = fp = fn = tn = reason_hits = 0
+    tp = fp = fn = tn = reason_hits = errors = 0
     tokens = {"input_tokens": 0, "output_tokens": 0}
     results = []
     for case in cases:
@@ -107,8 +107,14 @@ def main() -> int:
             shared_coordinate_count=ctx.get("shared_coordinate_count", 1),
             duplicate_candidates=len(ctx.get("duplicates", [])),
         )
-        run = review_listing(client, listing, signals, FixtureBackend(ctx),
-                             city_median_ppm2=ctx.get("city_median_ppm2"), model=args.model)
+        try:
+            run = review_listing(client, listing, signals, FixtureBackend(ctx),
+                                 city_median_ppm2=ctx.get("city_median_ppm2"), model=args.model)
+        except Exception as exc:  # one API error must not hide the other results
+            errors += 1
+            print(f"! {case['id']:<34} ERROR {type(exc).__name__}: {str(exc)[:160]}")
+            results.append({"id": case["id"], "label": label, "error": str(exc)[:300]})
+            continue
         for k in tokens:
             tokens[k] += run.usage.get(k, 0)
         res = run.result
@@ -134,11 +140,14 @@ def main() -> int:
     summary = {
         "model": args.model, "cases": len(cases), "tp": tp, "fp": fp, "fn": fn, "tn": tn,
         "precision": round(precision, 3), "recall": round(recall, 3),
-        "reason_accuracy": round(reason_acc, 3), **tokens, "plumbing": args.plumbing,
+        "reason_accuracy": round(reason_acc, 3), "errors": errors, **tokens, "plumbing": args.plumbing,
     }
     print("\nEVAL_SUMMARY " + " ".join(f"{k}={v}" for k, v in summary.items()))
     if args.out:
         Path(args.out).write_text(json.dumps({"summary": summary, "cases": results}, indent=1, ensure_ascii=False))
+    if errors:
+        print(f"{errors} case(s) failed with an API error; metrics cover the rest.")
+        return 1
     if precision < args.min_precision or recall < args.min_recall:
         print(f"Below threshold (precision >= {args.min_precision}, recall >= {args.min_recall}).")
         return 1
