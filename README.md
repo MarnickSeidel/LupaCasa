@@ -1,130 +1,108 @@
-# LupaCasa (Transparancy)
+# LupaCasa
 
-Real estate listing transparency for Colombia: a Python scraper loads listings from [Finca Raíz](https://www.fincaraiz.com.co) (and on-demand Metrocuadrado via analyze-url) into PostgreSQL, and a **Next.js** app surfaces filters, zone dossiers, and deal hints based on price per square meter versus neighborhood averages.
+[![CI](https://github.com/MarnickSeidel/LupaCasa/actions/workflows/ci.yml/badge.svg)](https://github.com/MarnickSeidel/LupaCasa/actions/workflows/ci.yml)
 
-**Docs map:** [AGENTS.md](AGENTS.md) (architecture) · [web/README.md](web/README.md) (web developer guide) · [docs/EMAIL_OPERATIONS.md](docs/EMAIL_OPERATIONS.md) (email cron) · [docs/ROADMAP.md](docs/ROADMAP.md) (backlog)
+Colombian property portals show asking prices but no context. A buyer in Pereira can't easily tell if 450M COP for a 70 m² apartment is fair, cheap or optimistic, and there is no public data on closed sales. LupaCasa collects listings from Finca Raíz every month and compares each asking price per m² with similar listings in the same area. It is for buyers and small investors who want a quick sense of whether an asking price is in line with the market.
 
-## What's in the repo
+All numbers are **asking prices**, not appraisals or closed sales.
 
-| Path | Role |
-|------|------|
-| `web/` | Next.js 14 app (App Router), Prisma, Tailwind — public SEO pages + internal tools |
-| `scraper/` | urllib + `__NEXT_DATA__` scraper; writes `Listing` rows with polite delays |
-| `web/data/neighborhoods/` | **Single source of truth** for barrio catalogs (used by web + scraper) |
-| `docker-compose.yml` | PostgreSQL 16 and optional production-style `web` service |
+## Status
 
-## Prerequisites
+In development, not public yet. No users, traffic or revenue.
 
-- **Docker** (for Postgres, and optionally the web image)
-- **Node.js 20+** and npm — for local `web/` development
-- **Python 3.11+** — for `scraper/`
-- Playwright is only used by `scraper/debug_page.py` (optional debugging)
+What works today:
+- Monthly data pipeline on GitHub Actions: about 95,000 listings across 17 cities (as of 2026-12).
+- Next.js app (Spanish/English): listing explorer, zone pages, price-per-m² trends, a heatmap, price drops and "opportunities" (listings priced below comparable ones).
+- Analyze a single listing by pasting a Finca Raíz or Metrocuadrado URL.
+- Weekly encrypted database backups.
 
-## Database (Docker)
+## Architecture
 
-From the project root:
-
-```bash
-docker compose up -d postgres
+```mermaid
+flowchart LR
+  subgraph GA["GitHub Actions (monthly cron)"]
+    S["Python scraper<br/>HTTP + __NEXT_DATA__"]
+    M["Maintenance<br/>deal scoring, zone aggregates,<br/>shrink + archive old listings"]
+    A["Claude agent<br/>reviews logs per runbook"]
+  end
+  FR["Finca Raíz<br/>listing pages"] --> S
+  S -->|"parse, resolve barrio,<br/>fingerprint diff, upsert"| DB[("PostgreSQL<br/>Supabase")]
+  M <--> DB
+  DB --> W["Next.js 14 app<br/>Prisma"]
+  U["Pasted listing URL"] -->|"analyze-url"| W
+  A --> R["GitHub issue<br/>run report"]
 ```
 
-Default DB: `pereira_realestate`, user/password `postgres` / `postgres`, host port **5433**.
+| Path | What it is |
+|------|------------|
+| `scraper/` | Python scraper and the monthly maintenance jobs. `scrape.py` extracts, `parse_fields.py` and `neighborhood_resolver.py` transform, `db.py` loads. |
+| `scraper/deal_engine.py`, `web/lib/dealEngine.ts` | Deal scoring (Python for the batch job, TypeScript for on-demand analysis, kept aligned) |
+| `web/` | Next.js App Router, Prisma, Tailwind. Public pages and API routes. |
+| `web/data/neighborhoods/` | Barrio catalogs, shared by the web app and the scraper |
+| `.github/workflows/` | CI, monthly scrape, weekly backup, manual DB maintenance |
 
-## Web app (`web/`)
+## How AI is used
 
-1. Copy env and point at your Postgres (local Docker or Supabase):
+**In operations: a scheduled review agent.** The monthly workflow (`.github/workflows/monthly-scrape.yml`) runs the scrape as plain, deterministic steps: pick cities due for a refresh, run a 20-listing smoke test, scrape one city at a time, then run maintenance. Its last step starts Claude (Sonnet, via `anthropics/claude-code-action`), which follows a written runbook, [`docs/SCRAPER_AUTOMATION.md`](docs/SCRAPER_AUTOMATION.md):
+- It reads the run logs and compares before/after counts.
+- It sorts each city into done, blocked (403/429), guarded or failed.
+- It writes the step summary and opens a GitHub issue with the report and any fixes needed.
 
-   ```bash
-   cp web/.env.example web/.env
-   ```
+The agent can't change the system:
+- The runbook forbids scraping, editing code, committing or opening PRs.
+- Its tools are limited to `Bash`, `Read`, `Write`, `Glob` and `Grep`, with a 60-turn cap.
+- Secrets must never appear in its output.
 
-2. Install and migrate:
+Any fix it proposes goes through a human and CI.
 
-   ```bash
-   cd web
-   npm install
-   npm run prisma:migrate
-   ```
+**In development: agents with written context.** I build with Claude Code and Cursor, steered by:
+- [`AGENTS.md`](AGENTS.md): architecture, invariants ("do not fight these"), high-impact files, what not to do.
+- [`.cursor/rules/`](.cursor/rules/): web, API and component conventions. `CLAUDE.md` imports them.
+- Runbooks in [`docs/`](docs/) for the scrape, email digests and the roadmap.
 
-3. Dev server ([http://localhost:3000](http://localhost:3000)):
+Agent-written changes are reviewed by me, and CI must pass (ESLint, `tsc --noEmit`, `next build`, Python compile check) before they land on `main`.
 
-   ```bash
-   npm run dev
-   ```
+**Not AI:** price scoring is deterministic. See the next section.
 
-With **Docker Compose** including `web`, the app is exposed on **port 3001**.
+## Key decisions and trade-offs
 
-### Environment variables
+- **Deterministic scoring, not an LLM.** A listing is compared with a pool of comparables (same city, barrio or zone, property type, estrato, construction state, size band). The score comes with a confidence level and reasons. Price judgments need to be reproducible and explainable, and cost nothing per listing. In 2026-12 I found that the results depended on the database's row order, so two identical runs could disagree. I fixed it by sorting the pool.
+- **Monthly batch, not continuous scraping.** Asking prices move slowly, a monthly run is polite to the source, and the whole pipeline fits in free GitHub Actions minutes. Runs are resumable: the cron fires on days 1–4 and only scrapes cities that are due.
+- **Never deactivate on partial data.** If any page fails to fetch, or fewer than 70% of a city's active listings were seen, the run skips marking unseen listings inactive. A blocked scrape must not wipe a city off the site.
+- **Supabase Free plan, with its limits designed in.** Managed Postgres at 0 cost, with backups handled by a workflow. The 0.5 GB limit drives the data lifecycle: old inactive listings lose their detail fields after 14 days, and after 90 days they move to a slim `listing_market_facts` table that keeps trends intact.
+- **2026-12 database bloat fix.** The database reached 667 MB (133% of the limit). The scraper already skipped unchanged listings by content fingerprint. The real churn was the deal refresh rewriting every active row each run, multiplied by 27 indexes. Updates are now conditional (`IS DISTINCT FROM`), and a gated `VACUUM FULL` workflow brought the database to 292 MB, with a verified backup taken first. Moving the "last seen" timestamp to its own table is next (see below).
+- **Backups encrypted because the repo is public.** Anyone signed in to GitHub can download Actions artifacts, so the weekly `pg_dump` is encrypted with `age` before upload, and the workflow refuses to run without a key.
 
-| Variable | Required | Purpose |
-|----------|----------|---------|
-| `DATABASE_URL` | Yes | Prisma runtime connection (pooled URL on Supabase) |
-| `DIRECT_URL` | Yes | Direct Postgres URL for migrations |
-| `NEXT_PUBLIC_SITE_URL` | Recommended | Canonical URLs, sitemap, Open Graph |
-| `RESEND_API_KEY` / `EMAIL_FROM` | Prod email | Transactional mail (optional in dev) |
-| `CRON_SECRET` | Prod cron | Auth for `/api/cron/send-digests` |
+## Run it locally
 
-See `web/.env.example` for Supabase and local Docker examples. Email digests: [docs/EMAIL_OPERATIONS.md](docs/EMAIL_OPERATIONS.md).
-
-## Scraper (`scraper/`)
-
-1. Copy and edit environment:
-
-   ```bash
-   cp scraper/.env.example scraper/.env
-   ```
-
-   `DATABASE_URL` must match your Postgres.
-
-2. Virtualenv and dependencies:
-
-   ```bash
-   cd scraper
-   python -m venv .venv
-   .venv\Scripts\activate
-   pip install -r requirements.txt
-   ```
-
-3. Full monthly refresh (all cities, multi-pass):
-
-   ```bash
-   python run_monthly_refresh.py
-   python run_monthly_refresh.py --test    # Pereira smoke test
-   python run_monthly_refresh.py --only cali
-   python run_monthly_refresh.py --skip bogota --default-max 500
-   ```
-
-   Useful flags: `--only`, `--skip`, `--default-max`, `--casas-apto-max`, `--stale-pages`.
-
-   Or via automation entry point:
-
-   ```bash
-   ./automation_run.sh
-   ```
-
-### Refresh derived data (no scraping)
-
-After listing data changes — or without running a scrape at all — recompute deal scores and refresh zone aggregates:
+Needs Docker, Node 20+ and Python 3.11+.
 
 ```bash
-cd scraper
-python refresh_derived_data.py
-python refresh_derived_data.py --city Pereira
+# 1. Database
+docker compose up -d postgres          # Postgres 16 on localhost:5433
+
+# 2. Web app
+cp web/.env.example web/.env           # point DATABASE_URL / DIRECT_URL at localhost:5433
+cd web && npm install && npm run prisma:migrate && npm run dev   # http://localhost:3000
+
+# 3. Scraper (small Pereira run)
+cp scraper/.env.example scraper/.env   # same database
+cd scraper && python -m venv .venv && source .venv/bin/activate   # Windows: .venv\Scripts\activate
+pip install -r requirements.txt
+MAX_LISTINGS_PER_RUN=50 python scrape.py
+python refresh_derived_data.py         # deal scores + zone aggregates
 ```
 
-This updates `is_deal`, `deal_score`, and `REFRESH MATERIALIZED VIEW CONCURRENTLY zone_list_aggregates`. The monthly refresh runs this automatically at the end.
+All environment variables are listed in [`web/.env.example`](web/.env.example) and [`scraper/.env.example`](scraper/.env.example). More detail: [`web/README.md`](web/README.md).
 
-**Notes:**
+## What I'd do next
 
-- `--city` limits **deal** recomputation (ILIKE); the materialized-view refresh is **always global**.
-- Concurrent MV refresh requires the expected unique indexes from migrations.
-- If scrape succeeds but the final maintenance step fails, listings may be fresh while deal scores / zone aggregates stay stale — re-run `refresh_derived_data.py`.
-- Per-page scrapes skip deal refresh for speed (`SKIP_DEAL_REFRESH=1` in automation); the global refresh at the end covers all cities.
+1. Move `last_seen_at` / `times_seen` to a narrow `listing_seen` table. That stops the monthly rewrite of every unchanged listing, which is the remaining source of database growth.
+2. Drop unused indexes and slim the JSON columns (`facilities`, `quality_flags`, `technical_sheet`), based on the index-usage report.
+3. Run the Playwright smoke test in CI against a seeded database.
+4. Before going public: rate limiting that works across instances, error tracking and privacy-respecting analytics.
+5. A second listing source, so comparables don't depend on one portal.
 
-## CI
+## Responsible use
 
-GitHub Actions (`.github/workflows/ci.yml`) runs web lint, typecheck, build, and scraper syntax checks on push/PR.
-
-## License / usage
-
-Use responsibly: scraping is subject to the target site's rules and applicable law. This project is for learning and local analysis unless you have explicit permission for broader use.
+The scraper uses plain HTTP with randomized delays, checks `robots.txt` before fetching, and stops the run when a city is blocked. Use of scraped data is subject to the source site's terms and local law.
