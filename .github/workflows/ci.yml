@@ -63,6 +63,23 @@ jobs:
     defaults:
       run:
         working-directory: scraper
+    # Throwaway Postgres for the listing-review end-to-end test.
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      TEST_DATABASE_URL: postgresql://postgres:postgres@localhost:5432/test
 
     steps:
       - uses: actions/checkout@v4
@@ -72,7 +89,22 @@ jobs:
           python-version: "3.11"
 
       - name: Install dependencies
-        run: pip install -r requirements.txt
+        run: pip install -r requirements-dev.txt
 
       - name: Syntax check
         run: python -m compileall -q .
+
+      - name: Apply migrations to the test database
+        working-directory: .
+        run: |
+          # The RLS migration references Prisma's bookkeeping table.
+          psql "$TEST_DATABASE_URL" -q -c "CREATE TABLE _prisma_migrations (id varchar(36) PRIMARY KEY)"
+          for f in $(ls -d web/prisma/migrations/*/ | sort); do
+            psql "$TEST_DATABASE_URL" -q -v ON_ERROR_STOP=1 -f "$f/migration.sql" > /dev/null
+          done
+
+      - name: Unit and end-to-end tests
+        run: python -m pytest -q tests
+
+      - name: Eval harness runs (no model)
+        run: python eval_listing_review.py --plumbing > /dev/null
