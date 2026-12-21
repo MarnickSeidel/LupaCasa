@@ -89,6 +89,7 @@ Commands, env vars, testing: [`web/README.md`](web/README.md) + `web/.env.exampl
 | `middleware.ts` | All routing |
 | `lib/i18n/` | EN/ES parity (edit the domain file, not the whole pack) |
 | `prisma/schema.prisma` | Needs migration |
+| `scraper/listing_review/` | LLM review agent: keep the validation in `schema.py` strict; run `pytest` and the eval after prompt changes |
 
 ### Where to start
 
