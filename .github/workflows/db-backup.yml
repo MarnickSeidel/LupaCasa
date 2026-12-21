@@ -50,7 +50,11 @@ jobs:
       - name: Install pg_dump ${{ env.PG_MAJOR }} and age
         run: |
           sudo apt-get update -q
-          sudo apt-get install -y -q postgresql-common age
+          sudo apt-get install -y -q postgresql-common
+          # Ubuntu's age is too old for post-quantum (age1pq1...) keys; use the upstream build.
+          curl -fsSL "https://dl.filippo.io/age/latest?for=linux/amd64" | tar -xz -C /tmp
+          sudo install -m 0755 /tmp/age/age /tmp/age/age-keygen /usr/local/bin/
+          age --version
           sudo /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y
           sudo apt-get install -y -q "postgresql-client-${PG_MAJOR}"
           echo "/usr/lib/postgresql/${PG_MAJOR}/bin" >> "$GITHUB_PATH"
