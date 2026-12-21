@@ -1,8 +1,10 @@
 name: DB keep-alive
 
-# Supabase Free pauses a project after about 7 days without activity, and the
-# monthly scrape then finds the database asleep. A tiny query every 3 days keeps
-# it awake. If the database is down, this run fails and GitHub emails you.
+# Supabase Free pauses a project after about 7 days of low activity, and the
+# monthly scrape then finds the database asleep. Every 3 days this sends a tiny
+# database query plus an API request (Supabase counts API traffic as activity).
+# If the project is paused anyway, it is restored. If the database is still
+# down, this run fails and GitHub emails you, well before the monthly scrape.
 on:
   schedule:
     - cron: "23 9 */3 * *" # every 3rd day, 09:23 UTC (04:23 Bogotá)
@@ -26,6 +28,21 @@ jobs:
       - name: Install client
         run: pip install psycopg2-binary==2.9.9 python-dotenv==1.0.1
 
-      - name: Ping database
+      - name: Ping database (restore if paused)
         working-directory: scraper
-        run: python -u wait_for_db.py --timeout 300
+        env:
+          SUPABASE_ACCESS_TOKEN: ${{ secrets.SUPABASE_ACCESS_TOKEN }}
+        run: python -u wait_for_db.py --timeout 300 --restore-if-paused
+
+      - name: Ping project API
+        env:
+          SUPABASE_ANON_KEY: ${{ secrets.SUPABASE_ANON_KEY }}
+        run: |
+          if [ -z "$SUPABASE_ANON_KEY" ]; then
+            echo "SUPABASE_ANON_KEY not set; skipping the API ping (database ping above still ran)."
+            exit 0
+          fi
+          ref=$(python3 -c 'import os,re; m=re.search(r"://postgres\.([a-z0-9]{20})[:@]", os.environ["DATABASE_URL"]); print(m.group(1) if m else "")')
+          if [ -z "$ref" ]; then echo "::warning::Could not read the project ref from DATABASE_URL"; exit 0; fi
+          code=$(curl -s -o /dev/null -w "%{http_code}" -H "apikey: $SUPABASE_ANON_KEY" "https://$ref.supabase.co/rest/v1/")
+          echo "Project API answered HTTP $code"

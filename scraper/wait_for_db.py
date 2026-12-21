@@ -14,9 +14,13 @@ Prints one machine-readable line at the end:
   DB_UNAVAILABLE attempts=N waited=Ss reason=<short reason>   (exit 4)
   DB_AUTH_FAILED reason=<short reason>                        (exit 5)
 
+With --restore-if-paused, a DB_UNAVAILABLE result triggers supabase_restore.py
+(restores the project only if Supabase reports it as paused) and then waits again.
+
 Usage:
-  python wait_for_db.py                 # wait up to 300 s
+  python wait_for_db.py                       # wait up to 300 s
   python wait_for_db.py --timeout 60
+  python wait_for_db.py --restore-if-paused   # monthly scrape and keep-alive
 """
 
 from __future__ import annotations
@@ -49,11 +53,7 @@ def _short(exc: Exception) -> str:
     return " ".join(text.split())[:160]
 
 
-def main() -> int:
-    ap = argparse.ArgumentParser(description="Wait for the database to accept connections.")
-    ap.add_argument("--timeout", type=int, default=300, help="Max seconds to wait (default 300)")
-    args = ap.parse_args()
-
+def wait(timeout: int) -> int:
     url = os.environ.get("DATABASE_URL", "").strip()
     if not url:
         print("DB_AUTH_FAILED reason=DATABASE_URL is not set")
@@ -83,7 +83,7 @@ def main() -> int:
                 return 5
 
         waited = time.monotonic() - start
-        if waited + delay > args.timeout:
+        if waited + delay > timeout:
             print(
                 f"DB_UNAVAILABLE attempts={attempt} waited={waited:.0f}s reason={last}",
                 flush=True,
@@ -92,6 +92,28 @@ def main() -> int:
         print(f"Database not available yet (attempt {attempt}: {last}); retrying in {delay:.0f}s", flush=True)
         time.sleep(delay)
         delay = min(delay * 2, 60.0)
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="Wait for the database to accept connections.")
+    ap.add_argument("--timeout", type=int, default=300, help="Max seconds to wait (default 300)")
+    ap.add_argument(
+        "--restore-if-paused",
+        action="store_true",
+        help="If still unavailable, restore the Supabase project when it is paused, then wait again",
+    )
+    args = ap.parse_args()
+
+    rc = wait(args.timeout)
+    if rc != 4 or not args.restore_if_paused:
+        return rc
+
+    from supabase_restore import ensure_restored
+
+    if ensure_restored() != 0:
+        print("DB_UNAVAILABLE reason=database down and not restored (see lines above)", flush=True)
+        return 4
+    return wait(600)
 
 
 if __name__ == "__main__":

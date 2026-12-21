@@ -55,14 +55,23 @@ Env available to Claude: `DATABASE_URL` (secret), `LOG`, `GH_TOKEN` (for `gh iss
 
 ```bash
 cat "$LOG/status.txt" 2>/dev/null || echo "NO_STATUS"
+cat "$LOG/db.log" 2>/dev/null
 ```
 
-- `DB_UNAVAILABLE ...`: the database did not answer within 5 minutes (Supabase Free pauses idle projects, or it is restarting or over quota). Nothing was scraped and nothing changed. Skip steps 1–3 and write a **Failed** report. Under "Problems / what the owner must do", write: open the Supabase dashboard, restore or restart the project, wait until it shows Healthy, then re-run this workflow (Run workflow → `stale_days` 7). Quote the `reason=` text.
+The database step is automatic: it waits, restores the project if Supabase reports it as **paused**, and waits again. You only report what it did.
+
+- `RESTORED waited=...` in `db.log`, then `DB_OK`: the project was paused and was restored automatically. Continue normally, and mention it in the report.
+- `DB_UNAVAILABLE ...`: the database is still down. Nothing was scraped and nothing changed. Skip steps 1–3 and write a **Failed** report. Use `db.log` to say why:
+  - `PROJECT_STATUS status=<X>`: Supabase reports the project as `<X>` (for example unhealthy or over quota). The owner must check the Supabase dashboard (Usage and Settings → General) and re-run this workflow once it shows Healthy.
+  - `RESTORE_SKIPPED`: the `SUPABASE_ACCESS_TOKEN` secret is not set, so a paused project could not be restored. The owner must restore it in the dashboard (or add the secret) and re-run.
+  - `RESTORE_FAILED`: the restore call failed or timed out. Quote the reason; the owner restores it in the dashboard and re-runs.
+
+  To re-run: Actions → Monthly scrape → Run workflow → `stale_days` 7.
 - `DB_AUTH_FAILED ...`: the `DATABASE_URL` secret is wrong or the password was reset. Same **Failed** report; the owner must update the secret.
 - `NO_STATUS`, or the step log shows a traceback before scraping (for example in `cities_due.py`): the run failed before scraping. Report **Failed** with the last lines of the error from the run log, and say which step failed.
 - Otherwise continue with Step 1.
 
-Do not try to restart, restore or reconfigure the database yourself.
+Do not try to restart, restore or reconfigure the database yourself; the workflow already did what is safe to automate.
 
 ### Step 1 — Read what happened
 

@@ -44,16 +44,20 @@ jobs:
         working-directory: scraper
         run: pip install -r requirements.txt
 
-      - name: Wait for database
+      - name: Wait for database (restore if paused)
         id: db
         working-directory: scraper
+        env:
+          # Fine-grained Supabase token, used only in this step. Optional: without
+          # it a paused project is reported instead of restored.
+          SUPABASE_ACCESS_TOKEN: ${{ secrets.SUPABASE_ACCESS_TOKEN }}
         run: |
-          # Supabase Free pauses idle projects and needs time after a restart.
-          # Retries for up to 5 min; a wrong password fails at once. The last
-          # line (DB_OK / DB_UNAVAILABLE / DB_AUTH_FAILED) goes to status.txt
-          # so the review agent can report it.
+          # Deterministic, no LLM. Retries for up to 5 min (restarting database);
+          # if Supabase reports the project as paused, restores it and waits again.
+          # Any other state is left alone and reported. The last line
+          # (DB_OK / DB_UNAVAILABLE / DB_AUTH_FAILED) goes to status.txt.
           mkdir -p "$LOG"
-          python -u wait_for_db.py --timeout 300 2>&1 | tee "$LOG/db.log"
+          python -u wait_for_db.py --timeout 300 --restore-if-paused 2>&1 | tee "$LOG/db.log"
           rc=${PIPESTATUS[0]}
           tail -n 1 "$LOG/db.log" >> "$LOG/status.txt"
           exit "$rc"
