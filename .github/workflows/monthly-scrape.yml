@@ -44,6 +44,20 @@ jobs:
         working-directory: scraper
         run: pip install -r requirements.txt
 
+      - name: Wait for database
+        id: db
+        working-directory: scraper
+        run: |
+          # Supabase Free pauses idle projects and needs time after a restart.
+          # Retries for up to 5 min; a wrong password fails at once. The last
+          # line (DB_OK / DB_UNAVAILABLE / DB_AUTH_FAILED) goes to status.txt
+          # so the review agent can report it.
+          mkdir -p "$LOG"
+          python -u wait_for_db.py --timeout 300 2>&1 | tee "$LOG/db.log"
+          rc=${PIPESTATUS[0]}
+          tail -n 1 "$LOG/db.log" >> "$LOG/status.txt"
+          exit "$rc"
+
       - name: Find cities due for refresh
         id: due
         working-directory: scraper
@@ -129,7 +143,9 @@ jobs:
           python -u archive_inactive_listings.py --apply --days 90 2>&1 | tee -a "$LOG/maintenance.log"
 
       - name: Claude reviews and reports
-        if: always() && steps.due.outputs.cities != ''
+        # Also runs when an earlier step failed (database down, crash before
+        # scraping), so a broken run is always reported instead of failing silently.
+        if: always() && (failure() || steps.due.outputs.cities != '')
         uses: anthropics/claude-code-action@v1
         env:
           GH_TOKEN: ${{ github.token }}

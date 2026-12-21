@@ -51,6 +51,19 @@ Env available to Claude: `DATABASE_URL` (secret), `LOG`, `GH_TOKEN` (for `gh iss
 
 ## 4. Steps for Claude
 
+### Step 0 — Did the run get started?
+
+```bash
+cat "$LOG/status.txt" 2>/dev/null || echo "NO_STATUS"
+```
+
+- `DB_UNAVAILABLE ...`: the database did not answer within 5 minutes (Supabase Free pauses idle projects, or it is restarting or over quota). Nothing was scraped and nothing changed. Skip steps 1–3 and write a **Failed** report. Under "Problems / what the owner must do", write: open the Supabase dashboard, restore or restart the project, wait until it shows Healthy, then re-run this workflow (Run workflow → `stale_days` 7). Quote the `reason=` text.
+- `DB_AUTH_FAILED ...`: the `DATABASE_URL` secret is wrong or the password was reset. Same **Failed** report; the owner must update the secret.
+- `NO_STATUS`, or the step log shows a traceback before scraping (for example in `cities_due.py`): the run failed before scraping. Report **Failed** with the last lines of the error from the run log, and say which step failed.
+- Otherwise continue with Step 1.
+
+Do not try to restart, restore or reconfigure the database yourself.
+
 ### Step 1 — Read what happened
 
 ```bash
@@ -72,6 +85,7 @@ How to read `status.txt`:
 | `BLOCKED <city>` | ≥4 types failed on page 1, so the remaining cities were not started. The guard should also have logged `SKIPPED_DEACTIVATION` for this city (nothing to undo). Only if it did **not** → §5. |
 | `TIME_UP before <city>` | Remaining cities will run tomorrow. Normal. |
 | `ALL_DONE` | Every due city finished. |
+| `DB_OK attempts=N waited=Ss` | Database was reachable. A long wait means the project was paused or restarting; mention it if `waited` > 60s. |
 
 Also check each finished city's `>>> <City>: marked N listings inactive` line. The guard should prevent mass deactivation, so if N is still more than about **a third** of that city's active count in `before.txt`, something slipped past it: treat the city as blocked (§5) and say so in Problems.
 
