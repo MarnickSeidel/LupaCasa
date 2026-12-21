@@ -1,19 +1,26 @@
+# Env files (examples are committed)
+.env
+.env.*
+!.env.example
+
 # Web
 web/node_modules/
 web/.next/
-web/.env
-web/.env.local
 
 # Scraper
 scraper/.venv/
-scraper/__pycache__/
-scraper/.env
+__pycache__/
 scraper/*.log
 scraper/_nb_snapshot*.json
 scraper/CV/
 
 # Claude Code (personal settings)
 .claude/settings.local.json
+
+# Backups and dumps
+*.dump
+*.dump.age
+*.sql.gz
 
 # OS
 .DS_Store
